@@ -3,6 +3,7 @@
 When working on this repository or any related repositories, **always follow these CI/CD and GitOps rules**. They define how we build, deploy, and manage our infrastructure.
 
 ## 1. CI/CD Architecture (Jenkins)
+- **Jenkins CLI**: Agents can use the Jenkins CLI tool located at `C:\Users\korki\jenkins-cli.jar` to interact with Jenkins (e.g. checking pipelines or triggering builds). Example: `java -jar C:\Users\korki\jenkins-cli.jar -s https://jenkins.devflux.ru/ [command]`. Authentication is required.
 All applications MUST have a `Jenkinsfile` defining a Multibranch Pipeline.
 - **Branching to Environments:**
   - `main` or `master` branches map to the **Production** contour (`prod`).
