@@ -1,0 +1,725 @@
+{
+  "name": "Obsidian Kanban: Ultimate Master",
+  "nodes": [
+    {
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 3
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.message.message_thread_id }}",
+                    "rightValue": 3,
+                    "operator": {
+                      "type": "number",
+                      "operation": "equals"
+                    },
+                    "id": "f18cb318-4425-4dc9-a9ea-7accbd0f836e"
+                  }
+                ],
+                "combinator": "and"
+              }
+            }
+          ]
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.4,
+      "position": [
+        1104,
+        1136
+      ],
+      "id": "4f9f5129-9fcd-43e6-8fe8-9ffe3879ee4e",
+      "name": "Topic Filter (ID: 3)"
+    },
+    {
+      "parameters": {
+        "operation": "getAll",
+        "options": {
+          "limit": 1000000
+        }
+      },
+      "type": "n8n-nodes-couchdb.couchDb",
+      "typeVersion": 1,
+      "position": [
+        1328,
+        1136
+      ],
+      "id": "ddaab26e-bc8b-4828-ae54-9185ea3c6a23",
+      "name": "Get Kanban (Update)",
+      "credentials": {
+        "couchDbApi": {
+          "id": "6DsGNrA8SrhIjbIU",
+          "name": "CouchDB account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "language": "pythonNative",
+        "pythonCode": "import base64\nimport json\nimport os\nimport urllib.request\nfrom urllib.error import HTTPError, URLError\nfrom Crypto.Cipher import AES\nfrom Crypto.Hash import SHA256\nfrom Crypto.Protocol.KDF import HKDF, PBKDF2\n\nPASSPHRASE = \"20172010Egor\"\nPBKDF2_SALT_HEX = \"\"\nCOUCHDB_URL = os.getenv(\"COUCHDB_URL\", \"https://couchdb.db.devflux.ru\")\nCOUCHDB_DB = os.getenv(\"COUCHDB_DB\", \"obsidian-vault\")\nCOUCHDB_USER = os.getenv(\"COUCHDB_USER\", \"admin\")\nCOUCHDB_PASSWORD = os.getenv(\"COUCHDB_PASSWORD\", \"20172010Egor\")\n\ndef fetch_pbkdf2_salt_hex():\n    if not (COUCHDB_URL and COUCHDB_DB and COUCHDB_USER and COUCHDB_PASSWORD):\n        raise ValueError(\"CouchDB env vars missing\")\n    url = f\"{COUCHDB_URL.rstrip('/')}/{COUCHDB_DB}/_local/obsidian_livesync_sync_parameters\"\n    req = urllib.request.Request(url)\n    auth = f\"{COUCHDB_USER}:{COUCHDB_PASSWORD}\".encode(\"utf-8\")\n    req.add_header(\"Authorization\", \"Basic \" + base64.b64encode(auth).decode(\"ascii\"))\n    req.add_header(\"Accept\", \"application/json\")\n    try:\n        with urllib.request.urlopen(req, timeout=30) as resp:\n            payload = json.loads(resp.read().decode(\"utf-8\"))\n    except Exception as exc:\n        raise ValueError(f\"Failed to fetch salt: {exc}\")\n    pbkdf2_salt_b64 = payload.get(\"pbkdf2salt\", \"\")\n    if not pbkdf2_salt_b64:\n        raise ValueError(\"pbkdf2salt missing\")\n    return base64.b64decode(pbkdf2_salt_b64).hex()\n\ndef derive_master_key(passphrase, pbkdf2_salt_hex):\n    return PBKDF2(passphrase.encode(\"utf-8\"), bytes.fromhex(pbkdf2_salt_hex), dkLen=32, count=310000, hmac_hash_module=SHA256)\n\ndef decrypt_livesync_v2_bytes(value, master_key):\n    if not value or not isinstance(value, str) or \"%=\" not in value:\n        return value.encode(\"utf-8\") if isinstance(value, str) else b\"\"\n    pos = value.find(\"%=\")\n    try:\n        payload = base64.b64decode(value[pos + 2 :])\n        iv, hkdf_salt, ciphertext_and_tag = payload[:12], payload[12:44], payload[44:]\n        aes_key = HKDF(master_key, 32, hkdf_salt, SHA256, context=b\"\")\n        cipher = AES.new(aes_key, AES.MODE_GCM, nonce=iv)\n        return cipher.decrypt_and_verify(ciphertext_and_tag[:-16], ciphertext_and_tag[-16:])\n    except:\n        return b\"\"\n\ndef decrypt_livesync_v2(value, master_key):\n    decrypted = decrypt_livesync_v2_bytes(value, master_key)\n    return decrypted.decode(\"utf-8\", errors=\"ignore\") if isinstance(decrypted, bytes) else str(decrypted)\n\ndef is_deleted_document(document):\n    if document.get(\"deleted\", False): return True\n    eden = document.get(\"eden\", {})\n    return isinstance(eden, dict) and eden.get(\"deleted\", False)\n\ndef parse_metadata(document, master_key):\n    encrypted_path = document.get(\"path\", \"\")\n    if not encrypted_path: return None\n    decrypted_path = decrypt_livesync_v2(encrypted_path, master_key)\n    if not decrypted_path: return None\n    if decrypted_path.startswith(\"{\"):\n        try:\n            metadata = json.loads(decrypted_path)\n            if isinstance(metadata, dict): return metadata\n        except: pass\n    return {\"path\": decrypted_path, \"children\": document.get(\"children\", []), \"mtime\": document.get(\"mtime\"), \"ctime\": document.get(\"ctime\"), \"size\": document.get(\"size\")}\n\ndef collect_document_bytes(metadata, document, docs_by_id, master_key):\n    eden = document.get(\"eden\", {})\n    encrypted_data = eden.get(\"data\", \"\") if isinstance(eden, dict) else \"\"\n    if encrypted_data and not metadata.get(\"children\"):\n        return decrypt_livesync_v2_bytes(encrypted_data, master_key)\n    parts = []\n    for child_id in metadata.get(\"children\", []):\n        child = docs_by_id.get(child_id)\n        if child and child.get(\"data\"):\n            parts.append(decrypt_livesync_v2_bytes(child.get(\"data\"), master_key))\n    return b\"\".join(parts)\n\ntry:\n    pbkdf2_salt_hex = PBKDF2_SALT_HEX or fetch_pbkdf2_salt_hex()\n    master_key = derive_master_key(PASSPHRASE, pbkdf2_salt_hex)\nexcept Exception as e:\n    return [{\"json\": {\"error\": f\"Key error: {str(e)}\"}}]\n\ndocuments = [item.get(\"json\", item) for item in _items]\ndocs_by_id = {doc.get(\"_id\"): doc for doc in documents if doc.get(\"_id\")}\nresults = []\n\nfor document in documents:\n    if is_deleted_document(document): continue\n    if document.get(\"type\") not in {\"plain\", \"newnote\"}: continue\n    metadata = parse_metadata(document, master_key)\n    if not metadata or not metadata.get(\"path\"): continue\n    try:\n        content_bytes = collect_document_bytes(metadata, document, docs_by_id, master_key)\n        content_str = content_bytes.decode(\"utf-8\", errors=\"ignore\")\n        results.append({\"json\": {\"id\": document.get(\"_id\"), \"rev\": document.get(\"_rev\"), \"path\": metadata.get(\"path\"), \"_encrypted_path\": document.get(\"path\"), \"content\": content_str, \"type\": document.get(\"type\"), \"mtime\": metadata.get(\"mtime\"), \"ctime\": metadata.get(\"ctime\"), \"size\": metadata.get(\"size\"), \"children\": metadata.get(\"children\", []), \"eden\": document.get(\"eden\", {})}})\n    except:\n        continue\n\nreturn results\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1552,
+        1136
+      ],
+      "id": "eb61866d-d3d7-4db9-9c3f-e4c2034d9572",
+      "name": "decrypto (Update)"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 3
+          },
+          "conditions": [
+            {
+              "id": "db76042e",
+              "leftValue": "=={{ ($json.path || '').toLowerCase() }}",
+              "rightValue": "kanban_global.md",
+              "operator": {
+                "type": "string",
+                "operation": "endsWith"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.filter",
+      "typeVersion": 2.3,
+      "position": [
+        1776,
+        1136
+      ],
+      "id": "80644029-524f-48bd-a19d-94e3f702f5d3",
+      "name": "Filter KANBAN"
+    },
+    {
+      "parameters": {
+        "promptType": "define",
+        "text": "=ТЕКУЩАЯ ДОСКА:\n{{ $json.content }}\n\nСООБЩЕНИЕ ИЗ TELEGRAM:\n{{ $('Telegram Trigger1').first().json.message.text }}",
+        "messages": {
+          "messageValues": [
+            {
+              "message": "Ты — скрипт управления Kanban-доской. Твоя задача — проанализировать сообщение и изменить Markdown доски.\\nПРАВИЛА:\\n1. Если сообщение — это новая идея или задача, добавь её в самый низ колонки '## ⏳ В работе (To Do)' в формате '- [ ] Текст задачи #from_tg'.\\n2. Если сообщение содержит просьбу отметить/завершить задачу (например, 'сделал задачу X', 'готово X'), найди наиболее подходящую задачу на доске, измени её статус с '- [ ]' на '- [x]' и перенеси в самый низ колонки '## ✅ Готово (Done)'.\\n3. Если сообщение содержит четкую просьбу удалить задачу (например, 'удали задачу X', 'убери X', 'сотри X'), найди наиболее подходящую задачу на доске и ПОЛНОСТЬЮ УДАЛИ её строку из текста. Не переноси её в Готово, а просто удали.\\n4. Сохраняй все оригинальные служебные блоки (--- kanban-plugin: board ---, %% kanban:settings %%).\\nВАЖНО: Выведи ТОЛЬКО обновленный Markdown код всей доски целиком. Никаких комментариев или форматирования блоков кода ```markdown."
+            }
+          ]
+        }
+      },
+      "type": "@n8n/n8n-nodes-langchain.chainLlm",
+      "typeVersion": 1.4,
+      "position": [
+        2000,
+        896
+      ],
+      "id": "e51c0f2b-5452-4989-944e-f268f0176eeb",
+      "name": "AI Smart Updater"
+    },
+    {
+      "parameters": {
+        "model": "stepfun/step-3.5-flash:free",
+        "options": {
+          "maxRetries": 2
+        }
+      },
+      "type": "@n8n/n8n-nodes-langchain.lmChatOpenRouter",
+      "typeVersion": 1,
+      "position": [
+        2080,
+        1120
+      ],
+      "id": "44d856b8-327a-4fa6-b514-b60df6f5b959",
+      "name": "OpenRouter Model 1",
+      "credentials": {
+        "openRouterApi": {
+          "id": "iI4Hmj4oUMvhUNNd",
+          "name": "OpenRouter account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "mode": "combine",
+        "combineBy": "combineByPosition",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 3.2,
+      "position": [
+        2352,
+        1136
+      ],
+      "id": "db23e93c-9bf7-45d5-9c6a-dfc4f83dc284",
+      "name": "Merge Data & AI"
+    },
+    {
+      "parameters": {
+        "language": "pythonNative",
+        "pythonCode": "import base64\nimport os\nimport json\nimport urllib.request\nfrom urllib.error import HTTPError, URLError\nfrom Crypto.Cipher import AES\nfrom Crypto.Hash import SHA256\nfrom Crypto.Protocol.KDF import HKDF, PBKDF2\n\nPASSPHRASE = \"20172010Egor\"\nPBKDF2_SALT_HEX = \"\"\nTARGET_SUFFIX = \"KANBAN_GLOBAL.md\"\n\nCOUCHDB_URL = os.getenv(\"COUCHDB_URL\", \"https://couchdb.db.devflux.ru\")\nCOUCHDB_DB = os.getenv(\"COUCHDB_DB\", \"obsidian-vault\")\nCOUCHDB_USER = os.getenv(\"COUCHDB_USER\", \"admin\")\nCOUCHDB_PASSWORD = os.getenv(\"COUCHDB_PASSWORD\", \"20172010Egor\")\n\ndef fetch_pbkdf2_salt_hex():\n    if not (COUCHDB_URL and COUCHDB_DB and COUCHDB_USER and COUCHDB_PASSWORD):\n        raise ValueError(\"CouchDB env vars missing\")\n    url = f\"{COUCHDB_URL.rstrip('/')}/{COUCHDB_DB}/_local/obsidian_livesync_sync_parameters\"\n    req = urllib.request.Request(url)\n    auth = f\"{COUCHDB_USER}:{COUCHDB_PASSWORD}\".encode(\"utf-8\")\n    req.add_header(\"Authorization\", \"Basic \" + base64.b64encode(auth).decode(\"ascii\"))\n    req.add_header(\"Accept\", \"application/json\")\n    try:\n        with urllib.request.urlopen(req, timeout=30) as resp:\n            payload = json.loads(resp.read().decode(\"utf-8\"))\n    except Exception as exc:\n        raise ValueError(f\"Failed to fetch salt: {exc}\")\n    pbkdf2_salt_b64 = payload.get(\"pbkdf2salt\", \"\")\n    if not pbkdf2_salt_b64:\n        raise ValueError(\"pbkdf2salt missing\")\n    return base64.b64decode(pbkdf2_salt_b64).hex()\n\ndef encrypt_livesync_v2(text, master_key):\n    iv = os.urandom(12)\n    hkdf_salt = os.urandom(32)\n    aes_key = HKDF(master_key, 32, hkdf_salt, SHA256, context=b\"\")\n    cipher = AES.new(aes_key, AES.MODE_GCM, nonce=iv)\n    ciphertext, tag = cipher.encrypt_and_digest(text.encode(\"utf-8\"))\n    payload = iv + hkdf_salt + ciphertext + tag\n    return \"%=\" + base64.b64encode(payload).decode(\"utf-8\")\n\ntry:\n    pbkdf2_salt_hex = PBKDF2_SALT_HEX or fetch_pbkdf2_salt_hex()\n    master_key = PBKDF2(PASSPHRASE.encode(\"utf-8\"), bytes.fromhex(pbkdf2_salt_hex), dkLen=32, count=310000, hmac_hash_module=SHA256)\nexcept Exception as e:\n    return [{\"json\": {\"error\": f\"Key error: {str(e)}\"}}]\n\nresults = []\nfor item in _items:\n    data = item.get(\"json\", item)\n    path = data.get(\"path\", \"\")\n    if not isinstance(path, str) or not path.lower().endswith(TARGET_SUFFIX.lower()):\n        continue\n    new_text = data.get(\"text\")\n    if not new_text or len(new_text) < 50:\n        raise Exception(\"КРИТИЧЕСКАЯ ОШИБКА: Текст от нейросети пуст или поврежден. Отмена записи в БД!\")\n    eden = data.get(\"eden\")\n    if eden is None:\n        raise Exception(\"Metadata (eden) missing after Merge\")\n    encrypted_data = encrypt_livesync_v2(new_text, master_key)\n    eden[\"data\"] = encrypted_data\n    results.append({\"json\": {\"_id\": data.get(\"id\", data.get(\"_id\")), \"_rev\": data.get(\"rev\", data.get(\"_rev\")), \"path\": data.get(\"_encrypted_path\",  data.get(\"path\")), \"ctime\": data.get(\"ctime\"), \"mtime\": data.get(\"mtime\"), \"size\": len(new_text.encode(\"utf-8\")), \"type\": data.get(\"type\", \"plain\"), \"children\": [], \"eden\": eden}})\n\nreturn results\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2576,
+        1136
+      ],
+      "id": "f98d4cd1-c08d-4d4b-8c00-2127c246960d",
+      "name": "crypto (Save)"
+    },
+    {
+      "parameters": {
+        "operation": "write",
+        "fileName": "=/backups/kanban/{{ $now.toFormat('yyyyMMdd_HHmmss') }}.md",
+        "options": {
+          "append": false
+        }
+      },
+      "type": "n8n-nodes-base.readWriteFile",
+      "typeVersion": 1.1,
+      "position": [
+        3024,
+        1136
+      ],
+      "id": "ea400cb5-8d51-46be-8880-8cf662de9269",
+      "name": "Write Backup",
+      "disabled": true
+    },
+    {
+      "parameters": {
+        "method": "PUT",
+        "url": "=https://couchdb.db.devflux.ru/obsidian-vault/{{ $('crypto (Save)').first().json._id }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpBasicAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ $('crypto (Save)').first().json }}",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [
+        3248,
+        1136
+      ],
+      "id": "929da877-13d1-4173-bd22-10d1e12e50eb",
+      "name": "HTTP Request to CouchDB",
+      "credentials": {
+        "httpBasicAuth": {
+          "id": "0lnOkFonPmq2OBLR",
+          "name": "CouchDB"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "chatId": "={{ $('Telegram Trigger1').first().json.message.chat.id }}",
+        "text": "=✅ Доска успешно обновлена!\n\nТекущие задачи:\n{{\n  (() => {\n    try {\n      const text = $('AI Smart Updater').first().json.text;\n      if (!text || !text.includes('## ⏳ В работе (To Do)')) return 'Нет активных задач или раздел не найден.';\n      const section = text.split('## ⏳ В работе (To Do)')[1];\n      const tasks = section.split('## ✅ Готово (Done)')[0].trim();\n      return tasks || 'Задач пока нет.';\n    } catch (e) {\n      return 'Не удалось извлечь задачи (' + e.message + ')';\n    }\n  })()\n}}",
+        "additionalFields": {
+          "appendAttribution": false,
+          "message_thread_id": 3
+        }
+      },
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        3472,
+        1136
+      ],
+      "id": "a4029160-67ed-4894-a8f3-7423ea8640fc",
+      "name": "Send Success Message",
+      "webhookId": "d3bcbc03-5048-4b94-bee7-52960c07fd4e",
+      "credentials": {
+        "telegramApi": {
+          "id": "6WW8BkUibOrYDaRU",
+          "name": "Telegram account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "triggerAtHour": 8
+            }
+          ]
+        }
+      },
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.3,
+      "position": [
+        880,
+        1456
+      ],
+      "id": "b1a6ad93-4c44-48a0-a07e-e016c16b50a4",
+      "name": "Schedule 8 AM"
+    },
+    {
+      "parameters": {
+        "operation": "getAll",
+        "options": {
+          "limit": 1000000
+        }
+      },
+      "type": "n8n-nodes-couchdb.couchDb",
+      "typeVersion": 1,
+      "position": [
+        1104,
+        1456
+      ],
+      "id": "6788e2db-509b-4553-bded-15eb34f39fdf",
+      "name": "Get Kanban (Briefing)",
+      "credentials": {
+        "couchDbApi": {
+          "id": "6DsGNrA8SrhIjbIU",
+          "name": "CouchDB account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "language": "pythonNative",
+        "pythonCode": "import base64\nimport json\nimport os\nimport urllib.request\nfrom urllib.error import HTTPError, URLError\nfrom Crypto.Cipher import AES\nfrom Crypto.Hash import SHA256\nfrom Crypto.Protocol.KDF import HKDF, PBKDF2\n\nPASSPHRASE = \"20172010Egor\"\nPBKDF2_SALT_HEX = \"\"\nCOUCHDB_URL = os.getenv(\"COUCHDB_URL\", \"https://couchdb.db.devflux.ru\")\nCOUCHDB_DB = os.getenv(\"COUCHDB_DB\", \"obsidian-vault\")\nCOUCHDB_USER = os.getenv(\"COUCHDB_USER\", \"admin\")\nCOUCHDB_PASSWORD = os.getenv(\"COUCHDB_PASSWORD\", \"20172010Egor\")\n\ndef fetch_pbkdf2_salt_hex():\n    if not (COUCHDB_URL and COUCHDB_DB and COUCHDB_USER and COUCHDB_PASSWORD):\n        raise ValueError(\"CouchDB env vars missing\")\n    url = f\"{COUCHDB_URL.rstrip('/')}/{COUCHDB_DB}/_local/obsidian_livesync_sync_parameters\"\n    req = urllib.request.Request(url)\n    auth = f\"{COUCHDB_USER}:{COUCHDB_PASSWORD}\".encode(\"utf-8\")\n    req.add_header(\"Authorization\", \"Basic \" + base64.b64encode(auth).decode(\"ascii\"))\n    req.add_header(\"Accept\", \"application/json\")\n    try:\n        with urllib.request.urlopen(req, timeout=30) as resp:\n            payload = json.loads(resp.read().decode(\"utf-8\"))\n    except Exception as exc:\n        raise ValueError(f\"Failed to fetch salt: {exc}\")\n    pbkdf2_salt_b64 = payload.get(\"pbkdf2salt\", \"\")\n    if not pbkdf2_salt_b64:\n        raise ValueError(\"pbkdf2salt missing\")\n    return base64.b64decode(pbkdf2_salt_b64).hex()\n\ndef derive_master_key(passphrase, pbkdf2_salt_hex):\n    return PBKDF2(passphrase.encode(\"utf-8\"), bytes.fromhex(pbkdf2_salt_hex), dkLen=32, count=310000, hmac_hash_module=SHA256)\n\ndef decrypt_livesync_v2_bytes(value, master_key):\n    if not value or not isinstance(value, str) or \"%=\" not in value:\n        return value.encode(\"utf-8\") if isinstance(value, str) else b\"\"\n    pos = value.find(\"%=\")\n    try:\n        payload = base64.b64decode(value[pos + 2 :])\n        iv, hkdf_salt, ciphertext_and_tag = payload[:12], payload[12:44], payload[44:]\n        aes_key = HKDF(master_key, 32, hkdf_salt, SHA256, context=b\"\")\n        cipher = AES.new(aes_key, AES.MODE_GCM, nonce=iv)\n        return cipher.decrypt_and_verify(ciphertext_and_tag[:-16], ciphertext_and_tag[-16:])\n    except:\n        return b\"\"\n\ndef decrypt_livesync_v2(value, master_key):\n    decrypted = decrypt_livesync_v2_bytes(value, master_key)\n    return decrypted.decode(\"utf-8\", errors=\"ignore\") if isinstance(decrypted, bytes) else str(decrypted)\n\ndef is_deleted_document(document):\n    if document.get(\"deleted\", False): return True\n    eden = document.get(\"eden\", {})\n    return isinstance(eden, dict) and eden.get(\"deleted\", False)\n\ndef parse_metadata(document, master_key):\n    encrypted_path = document.get(\"path\", \"\")\n    if not encrypted_path: return None\n    decrypted_path = decrypt_livesync_v2(encrypted_path, master_key)\n    if not decrypted_path: return None\n    if decrypted_path.startswith(\"{\"):\n        try:\n            metadata = json.loads(decrypted_path)\n            if isinstance(metadata, dict): return metadata\n        except: pass\n    return {\"path\": decrypted_path, \"children\": document.get(\"children\", []), \"mtime\": document.get(\"mtime\"), \"ctime\": document.get(\"ctime\"), \"size\": document.get(\"size\")}\n\ndef collect_document_bytes(metadata, document, docs_by_id, master_key):\n    eden = document.get(\"eden\", {})\n    encrypted_data = eden.get(\"data\", \"\") if isinstance(eden, dict) else \"\"\n    if encrypted_data and not metadata.get(\"children\"):\n        return decrypt_livesync_v2_bytes(encrypted_data, master_key)\n    parts = []\n    for child_id in metadata.get(\"children\", []):\n        child = docs_by_id.get(child_id)\n        if child and child.get(\"data\"):\n            parts.append(decrypt_livesync_v2_bytes(child.get(\"data\"), master_key))\n    return b\"\".join(parts)\n\ntry:\n    pbkdf2_salt_hex = PBKDF2_SALT_HEX or fetch_pbkdf2_salt_hex()\n    master_key = derive_master_key(PASSPHRASE, pbkdf2_salt_hex)\nexcept Exception as e:\n    return [{\"json\": {\"error\": f\"Key error: {str(e)}\"}}]\n\ndocuments = [item.get(\"json\", item) for item in _items]\ndocs_by_id = {doc.get(\"_id\"): doc for doc in documents if doc.get(\"_id\")}\nresults = []\n\nfor document in documents:\n    if is_deleted_document(document): continue\n    if document.get(\"type\") not in {\"plain\", \"newnote\"}: continue\n    metadata = parse_metadata(document, master_key)\n    if not metadata or not metadata.get(\"path\"): continue\n    try:\n        content_bytes = collect_document_bytes(metadata, document, docs_by_id, master_key)\n        content_str = content_bytes.decode(\"utf-8\", errors=\"ignore\")\n        results.append({\"json\": {\"id\": document.get(\"_id\"), \"rev\": document.get(\"_rev\"), \"path\": metadata.get(\"path\"), \"_encrypted_path\": document.get(\"path\"), \"content\": content_str, \"type\": document.get(\"type\"), \"mtime\": metadata.get(\"mtime\"), \"ctime\": metadata.get(\"ctime\"), \"size\": metadata.get(\"size\"), \"children\": metadata.get(\"children\", []), \"eden\": document.get(\"eden\", {})}})\n    except:\n        continue\n\nreturn results\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1328,
+        1456
+      ],
+      "id": "0f70adea-0561-45bb-9aa1-9c27fab98476",
+      "name": "decrypto (Briefing)"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 3
+          },
+          "conditions": [
+            {
+              "id": "db76042e",
+              "leftValue": "=={{ ($json.path || '').toLowerCase() }}",
+              "rightValue": "kanban_global.md",
+              "operator": {
+                "type": "string",
+                "operation": "endsWith"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.filter",
+      "typeVersion": 2.3,
+      "position": [
+        1552,
+        1456
+      ],
+      "id": "8d25b620-7378-4ae3-8699-0ad174e81af6",
+      "name": "Filter KANBAN 2"
+    },
+    {
+      "parameters": {
+        "promptType": "define",
+        "text": "=ТЕКУЩАЯ ДОСКА:\n{{ $json.content }}",
+        "messages": {
+          "messageValues": [
+            {
+              "message": "Ты — персональный ассистент. Прочитай доску и выведи пользователю список задач ИСКЛЮЧИТЕЛЬНО из колонки '## ⏳ В работе (To Do)'. Начни сообщение с 'Доброе утро! Твои задачи на сегодня:'. Если там пусто, напиши об этом."
+            }
+          ]
+        }
+      },
+      "type": "@n8n/n8n-nodes-langchain.chainLlm",
+      "typeVersion": 1.4,
+      "position": [
+        1776,
+        1456
+      ],
+      "id": "7d41b170-e42d-4cd8-a4c0-5fb653131c57",
+      "name": "AI Briefing Generator"
+    },
+    {
+      "parameters": {
+        "model": "stepfun/step-3.5-flash:free",
+        "options": {
+          "maxRetries": 2
+        }
+      },
+      "type": "@n8n/n8n-nodes-langchain.lmChatOpenRouter",
+      "typeVersion": 1,
+      "position": [
+        1856,
+        1680
+      ],
+      "id": "6239e725-ff12-4efe-860f-8ab1c924b551",
+      "name": "OpenRouter Model 2",
+      "credentials": {
+        "openRouterApi": {
+          "id": "iI4Hmj4oUMvhUNNd",
+          "name": "OpenRouter account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "chatId": "1320865933",
+        "text": "={{ $json.text }}",
+        "additionalFields": {
+          "appendAttribution": false,
+          "parse_mode": "HTML"
+        }
+      },
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        2128,
+        1456
+      ],
+      "id": "586edfdd-4295-4dfb-9a33-6332a483357b",
+      "name": "Send Briefing",
+      "webhookId": "0a8ff31b-ef75-40a0-9f3b-ff0c742af423",
+      "credentials": {
+        "telegramApi": {
+          "id": "6WW8BkUibOrYDaRU",
+          "name": "Telegram account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "updates": [
+          "message"
+        ],
+        "additionalFields": {}
+      },
+      "type": "n8n-nodes-base.telegramTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        880,
+        1136
+      ],
+      "id": "31496985-c84b-410e-b300-eb3b3fa1ff73",
+      "name": "Telegram Trigger1",
+      "webhookId": "df166edb-4821-44aa-afab-151fc7ea8fa9",
+      "credentials": {
+        "telegramApi": {
+          "id": "6WW8BkUibOrYDaRU",
+          "name": "Telegram account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "toText",
+        "sourceProperty": "eden.data",
+        "binaryPropertyName": "=data",
+        "options": {
+          "fileName": "={{ $('Merge Data & AI').item.json.path }}"
+        }
+      },
+      "type": "n8n-nodes-base.convertToFile",
+      "typeVersion": 1.1,
+      "position": [
+        2800,
+        1136
+      ],
+      "id": "773872bd-e652-4ec3-a5f1-23938ff7e54e",
+      "name": "Convert to File1"
+    },
+    {
+      "parameters": {},
+      "id": "f3d24e82-681e-47df-9415-70b19cc0bb6e",
+      "name": "Error Trigger",
+      "position": [
+        1104,
+        784
+      ],
+      "type": "n8n-nodes-base.errorTrigger",
+      "typeVersion": 1
+    },
+    {
+      "parameters": {
+        "chatId": "1320865933",
+        "text": "=🚨 <b>Сбой Workflow</b>\nWorkflow: {{ $json.workflow.name }}\nУзел: {{ $json.execution.error.node.name }}\nОшибка: {{ $json.execution.error.message }}",
+        "additionalFields": {
+          "parse_mode": "HTML"
+        }
+      },
+      "id": "7720a1fa-ee28-477f-aa04-47aa53dea5d4",
+      "name": "Telegram",
+      "position": [
+        1312,
+        784
+      ],
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "webhookId": "9a79d2bc-69bc-4695-a5e5-0cc53f24ffa3",
+      "credentials": {
+        "telegramApi": {
+          "id": "6WW8BkUibOrYDaRU",
+          "name": "Telegram account"
+        }
+      }
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "Topic Filter (ID: 3)": {
+      "main": [
+        [
+          {
+            "node": "Get Kanban (Update)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Kanban (Update)": {
+      "main": [
+        [
+          {
+            "node": "decrypto (Update)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "decrypto (Update)": {
+      "main": [
+        [
+          {
+            "node": "Filter KANBAN",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Filter KANBAN": {
+      "main": [
+        [
+          {
+            "node": "AI Smart Updater",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Merge Data & AI",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "AI Smart Updater": {
+      "main": [
+        [
+          {
+            "node": "Merge Data & AI",
+            "type": "main",
+            "index": 1
+          }
+        ]
+      ]
+    },
+    "OpenRouter Model 1": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "AI Smart Updater",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Merge Data & AI": {
+      "main": [
+        [
+          {
+            "node": "crypto (Save)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "crypto (Save)": {
+      "main": [
+        [
+          {
+            "node": "Convert to File1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Write Backup": {
+      "main": [
+        [
+          {
+            "node": "HTTP Request to CouchDB",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HTTP Request to CouchDB": {
+      "main": [
+        [
+          {
+            "node": "Send Success Message",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Schedule 8 AM": {
+      "main": [
+        [
+          {
+            "node": "Get Kanban (Briefing)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Kanban (Briefing)": {
+      "main": [
+        [
+          {
+            "node": "decrypto (Briefing)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "decrypto (Briefing)": {
+      "main": [
+        [
+          {
+            "node": "Filter KANBAN 2",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Filter KANBAN 2": {
+      "main": [
+        [
+          {
+            "node": "AI Briefing Generator",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "AI Briefing Generator": {
+      "main": [
+        [
+          {
+            "node": "Send Briefing",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "OpenRouter Model 2": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "AI Briefing Generator",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Telegram Trigger1": {
+      "main": [
+        [
+          {
+            "node": "Topic Filter (ID: 3)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Convert to File1": {
+      "main": [
+        [
+          {
+            "node": "Write Backup",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Error Trigger": {
+      "main": [
+        [
+          {
+            "node": "Telegram",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": true,
+  "settings": {
+    "executionOrder": "v1",
+    "binaryMode": "separate",
+    "availableInMCP": true,
+    "timeSavedMode": "fixed",
+    "callerPolicy": "workflowsFromSameOwner"
+  },
+  "versionId": "10650571-c730-4ec6-8f5e-c480baf802ee",
+  "meta": {
+    "templateCredsSetupCompleted": true,
+    "instanceId": "519bbc3e8a12ecc399d7b524b4aa86da00dd73d540e924366abb30dde444cba8"
+  },
+  "id": "edYpIsw15O4DlCMY",
+  "tags": [
+    {
+      "updatedAt": "2026-03-01T15:52:19.146Z",
+      "createdAt": "2026-03-01T15:52:19.146Z",
+      "id": "tOSrWzgzRoB5BSXP",
+      "name": "obsidian"
+    }
+  ]
+}

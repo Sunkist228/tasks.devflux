@@ -1,0 +1,5 @@
+# Cursor Rules
+For all automated or agentic tasks within this repository, YOU MUST ALWAYS refer to `AGENTS.md` in the root folder.
+`AGENTS.md` contains strict CI/CD and GitOps rules that define how to interact with the build pipeline, the centralized GitOps repository, and secrets management.
+
+Read `AGENTS.md` before making changes to any Dockerfiles, Jenkinsfiles, Kubernetes manifests, or deployment configurations.
