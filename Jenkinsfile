@@ -5,7 +5,7 @@ pipeline {
 
     environment {
         HARBOR_URL = "harbor.devflux.ru"
-        REGISTRY = "${HARBOR_URL}/tasks-devflux"
+        REGISTRY = "${HARBOR_URL}/tasks.devflux"
         IMAGE_TAG = "${env.BUILD_NUMBER}"
         BRANCH_NAME_SAFE = "${env.BRANCH_NAME ?: 'develop'}"
         DEPLOY_STAGE = "${env.BRANCH_NAME == 'main' || env.BRANCH_NAME == 'master' ? 'prod' : 'dev'}"
